@@ -1,0 +1,726 @@
+import json
+import os
+from flask import Flask, jsonify, render_template_string, request
+
+app = Flask(__name__)
+
+DATA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "band_schedule.json")
+DAYS = ["월", "화", "수", "목", "금", "토", "일"]
+TIME_SLOTS = [
+    "08:00", "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30",
+    "12:00", "12:30", "13:00", "13:30", "14:00", "14:30", "15:00", "15:30",
+    "16:00", "16:30", "17:00", "17:30", "18:00", "18:30", "19:00", "19:30",
+    "20:00", "20:30", "21:00", "21:30", "22:00", "22:30", "23:00", "23:30",
+]
+
+
+def is_school_locked(day_idx: int, slot: str) -> bool:
+    """월~금(0~4) 08:30~16:30 사이 시간은 학교 수업으로 잠금."""
+    if day_idx >= 5:
+        return False
+    return "08:30" <= slot <= "16:30"
+
+
+def create_default_state() -> dict:
+    members = []
+    for i in range(9):
+        schedule = {}
+        for d_idx, day in enumerate(DAYS):
+            schedule[day] = [
+                False if is_school_locked(d_idx, slot) else False
+                for slot in TIME_SLOTS
+            ]
+        members.append({
+            "id": i + 1,
+            "name": f"멤버 {i + 1}",
+            "schedule": schedule,
+        })
+    return {
+        "members": members,
+        "minCount": 9,
+    }
+
+
+def load_state() -> dict:
+    if not os.path.exists(DATA_FILE):
+        state = create_default_state()
+        save_state(state)
+        return state
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if "members" not in data or len(data["members"]) != 9:
+            return create_default_state()
+        # 잠금 시간대 강제 보호
+        for member in data["members"]:
+            for d_idx, day in enumerate(DAYS):
+                day_slots = member.get("schedule", {}).get(day)
+                if not isinstance(day_slots, list) or len(day_slots) != len(TIME_SLOTS):
+                    member["schedule"][day] = [False for _ in TIME_SLOTS]
+                for s_idx, slot in enumerate(TIME_SLOTS):
+                    if is_school_locked(d_idx, slot):
+                        member["schedule"][day][s_idx] = False
+        if "minCount" not in data:
+            data["minCount"] = 9
+        return data
+    except Exception:
+        return create_default_state()
+
+
+def save_state(state: dict) -> None:
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>9인 밴드 합주 시간 조율기</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #0b1120;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #22c55e;
+      --locked: #334155;
+      --border: #334155;
+    }
+
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding: 16px 20px;
+      background: var(--panel);
+      border-radius: 14px;
+      border: 1px solid var(--border);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+    }
+
+    .subtitle {
+      margin: 4px 0 0;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .status-badge {
+      font-size: 0.82rem;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+
+    .member-tabs {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .member-tab {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      cursor: pointer;
+      text-align: left;
+      transition: 0.15s ease;
+    }
+
+    .member-tab.active {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: var(--accent);
+    }
+
+    .member-tab .sub {
+      display: block;
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 1.45fr 1fr;
+      gap: 16px;
+    }
+
+    @media (max-width: 980px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .name-input {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 0.9rem;
+      width: 170px;
+    }
+
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 11px;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+    }
+
+    button.primary {
+      background: var(--accent);
+      color: #062033;
+      border-color: var(--accent);
+      font-weight: 700;
+    }
+
+    .grid-wrap {
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+    }
+
+    th, td {
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      text-align: center;
+      height: 24px;
+      padding: 0;
+    }
+
+    th {
+      background: var(--panel-2);
+      color: var(--muted);
+      padding: 6px 4px;
+      font-weight: 600;
+    }
+
+    .time-label {
+      width: 54px;
+      background: var(--panel-2);
+      color: var(--muted);
+      font-size: 0.72rem;
+    }
+
+    .slot-cell {
+      cursor: pointer;
+      background: rgba(15, 23, 42, 0.5);
+    }
+
+    .slot-cell.active {
+      background: rgba(34, 197, 94, 0.75);
+    }
+
+    .slot-cell.locked {
+      background: repeating-linear-gradient(
+        -45deg,
+        #273244,
+        #273244 6px,
+        #1e293b 6px,
+        #1e293b 12px
+      );
+      color: #64748b;
+      cursor: not-allowed;
+      font-size: 0.65rem;
+    }
+
+    .heat-cell {
+      font-size: 0.7rem;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .heat-cell.locked {
+      background: #273244;
+      color: #64748b;
+      font-size: 0.65rem;
+    }
+
+    .result-box {
+      margin-top: 12px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      white-space: pre-line;
+      font-size: 0.86rem;
+      line-height: 1.5;
+      min-height: 130px;
+    }
+
+    .filter-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+
+    select {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>🎸 9인 밴드 합주 시간 조율기</h1>
+        <p class="subtitle">월~금 08:30~16:30은 학교 수업 시간으로 자동 잠금됩니다. 드래그 또는 클릭으로 시간을 선택하세요.</p>
+      </div>
+      <div class="status-badge" id="saveStatus">연결 중...</div>
+    </header>
+
+    <div class="member-tabs" id="memberTabs"></div>
+
+    <div class="layout">
+      <div class="card">
+        <div class="toolbar">
+          <div>
+            <label for="memberNameInput">선택 멤버 이름: </label>
+            <input id="memberNameInput" class="name-input" type="text" maxlength="20" />
+          </div>
+          <div class="btn-group">
+            <button type="button" onclick="applyPreset('weekdayEvening')">평일 저녁(17:00~)</button>
+            <button type="button" onclick="applyPreset('weekend')">주말 전체</button>
+            <button type="button" onclick="applyPreset('clear')">선택 해제</button>
+            <button type="button" class="primary" onclick="persistState()">서버 저장</button>
+          </div>
+        </div>
+        <div class="grid-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>시간</th>
+                <th>월</th>
+                <th>화</th>
+                <th>수</th>
+                <th>목</th>
+                <th>금</th>
+                <th>토</th>
+                <th>일</th>
+              </tr>
+            </thead>
+            <tbody id="personalGrid"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="filter-row">
+          <strong>합주 가능 시간 추출</strong>
+          <div>
+            <label for="minCountSelect">최소 인원: </label>
+            <select id="minCountSelect" onchange="onMinCountChange()">
+              <option value="9">9명 전원 (100%)</option>
+              <option value="8">8명 이상</option>
+              <option value="7">7명 이상</option>
+              <option value="6">6명 이상</option>
+              <option value="5">5명 이상</option>
+            </select>
+            <button type="button" onclick="copyResultText()">결과 복사</button>
+          </div>
+        </div>
+
+        <div class="grid-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>시간</th>
+                <th>월</th>
+                <th>화</th>
+                <th>수</th>
+                <th>목</th>
+                <th>금</th>
+                <th>토</th>
+                <th>일</th>
+              </tr>
+            </thead>
+            <tbody id="heatmapGrid"></tbody>
+          </table>
+        </div>
+
+        <div class="result-box" id="matchedOutput"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DAYS = ["월", "화", "수", "목", "금", "토", "일"];
+    const TIME_SLOTS = [
+      "08:00", "08:30", "09:00", "09:30", "10:00", "10:30", "11:00", "11:30",
+      "12:00", "12:30", "13:00", "13:30", "14:00", "14:30", "15:00", "15:30",
+      "16:00", "16:30", "17:00", "17:30", "18:00", "18:30", "19:00", "19:30",
+      "20:00", "20:30", "21:00", "21:30", "22:00", "22:30", "23:00", "23:30"
+    ];
+
+    let appState = null;
+    let currentMemberIdx = 0;
+    let isDragging = false;
+    let dragTargetValue = true;
+    let saveTimer = null;
+
+    function isSchoolLocked(dayIdx, slot) {
+      return dayIdx < 5 && slot >= "08:30" && slot <= "16:30";
+    }
+
+    function setStatus(text) {
+      document.getElementById("saveStatus").textContent = text;
+    }
+
+    async function fetchInitialState() {
+      try {
+        const res = await fetch("/api/state");
+        appState = await res.json();
+        document.getElementById("minCountSelect").value = String(appState.minCount || 9);
+        renderAll();
+        setStatus("동기화 완료");
+      } catch (err) {
+        setStatus("서버 연결 오류");
+      }
+    }
+
+    function scheduleAutoSave() {
+      setStatus("저장 대기 중...");
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(persistState, 300);
+    }
+
+    async function persistState() {
+      if (!appState) return;
+      try {
+        const res = await fetch("/api/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(appState),
+        });
+        if (!res.ok) throw new Error("save failed");
+        setStatus("저장됨");
+      } catch (err) {
+        setStatus("저장 실패");
+      }
+    }
+
+    function renderMemberTabs() {
+      const container = document.getElementById("memberTabs");
+      container.innerHTML = "";
+      appState.members.forEach((m, idx) => {
+        const count = DAYS.reduce((acc, d) => acc + m.schedule[d].filter(Boolean).length, 0);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "member-tab" + (idx === currentMemberIdx ? " active" : "");
+        btn.innerHTML = `<strong>${escapeHtml(m.name)}</strong><span class="sub">${count * 0.5}시간 선택</span>`;
+        btn.onclick = () => {
+          currentMemberIdx = idx;
+          renderAll();
+        };
+        container.appendChild(btn);
+      });
+
+      const nameInput = document.getElementById("memberNameInput");
+      nameInput.value = appState.members[currentMemberIdx].name;
+      nameInput.oninput = (e) => {
+        appState.members[currentMemberIdx].name = e.target.value || `멤버 ${currentMemberIdx + 1}`;
+        renderMemberTabs();
+        renderMatchedSummary();
+        scheduleAutoSave();
+      };
+    }
+
+    function renderPersonalGrid() {
+      const tbody = document.getElementById("personalGrid");
+      tbody.innerHTML = "";
+      const member = appState.members[currentMemberIdx];
+
+      TIME_SLOTS.forEach((slot, sIdx) => {
+        const tr = document.createElement("tr");
+        const th = document.createElement("td");
+        th.className = "time-label";
+        th.textContent = slot;
+        tr.appendChild(th);
+
+        DAYS.forEach((day, dIdx) => {
+          const td = document.createElement("td");
+          const locked = isSchoolLocked(dIdx, slot);
+          if (locked) {
+            td.className = "slot-cell locked";
+            td.textContent = "수업";
+          } else {
+            const active = !!member.schedule[day][sIdx];
+            td.className = "slot-cell" + (active ? " active" : "");
+            td.onmousedown = () => {
+              isDragging = true;
+              dragTargetValue = !member.schedule[day][sIdx];
+              member.schedule[day][sIdx] = dragTargetValue;
+              renderPersonalGrid();
+              renderHeatmapAndSummary();
+              scheduleAutoSave();
+            };
+            td.onmouseenter = () => {
+              if (!isDragging) return;
+              if (member.schedule[day][sIdx] !== dragTargetValue) {
+                member.schedule[day][sIdx] = dragTargetValue;
+                renderPersonalGrid();
+                renderHeatmapAndSummary();
+                scheduleAutoSave();
+              }
+            };
+          }
+          tr.appendChild(td);
+        });
+
+        tbody.appendChild(tr);
+      });
+    }
+
+    function getAvailableCount(day, sIdx) {
+      return appState.members.reduce((sum, m) => sum + (m.schedule[day][sIdx] ? 1 : 0), 0);
+    }
+
+    function renderHeatmapAndSummary() {
+      const tbody = document.getElementById("heatmapGrid");
+      tbody.innerHTML = "";
+      const minCount = Number(document.getElementById("minCountSelect").value || 9);
+
+      TIME_SLOTS.forEach((slot, sIdx) => {
+        const tr = document.createElement("tr");
+        const th = document.createElement("td");
+        th.className = "time-label";
+        th.textContent = slot;
+        tr.appendChild(th);
+
+        DAYS.forEach((day, dIdx) => {
+          const td = document.createElement("td");
+          if (isSchoolLocked(dIdx, slot)) {
+            td.className = "heat-cell locked";
+            td.textContent = "-";
+          } else {
+            const cnt = getAvailableCount(day, sIdx);
+            td.className = "heat-cell";
+            td.textContent = cnt > 0 ? String(cnt) : "";
+            if (cnt >= minCount) {
+              td.style.background = "rgba(34, 197, 94, 0.85)";
+              td.style.color = "#052e16";
+            } else if (cnt > 0) {
+              const alpha = Math.min(0.65, 0.12 + cnt * 0.06);
+              td.style.background = `rgba(56, 189, 248, ${alpha})`;
+            }
+          }
+          tr.appendChild(td);
+        });
+
+        tbody.appendChild(tr);
+      });
+
+      renderMatchedSummary();
+    }
+
+    function addThirtyMinutes(timeStr) {
+      const [h, m] = timeStr.split(":").map(Number);
+      const total = h * 60 + m + 30;
+      const nh = String(Math.floor(total / 60)).padStart(2, "0");
+      const nm = String(total % 60).padStart(2, "0");
+      return `${nh}:${nm}`;
+    }
+
+    function renderMatchedSummary() {
+      const minCount = Number(document.getElementById("minCountSelect").value || 9);
+      const lines = [`[밴드 합주 가능 시간 - ${minCount}명 이상]`];
+
+      DAYS.forEach((day, dIdx) => {
+        const ranges = [];
+        let startIdx = null;
+
+        for (let sIdx = 0; sIdx < TIME_SLOTS.length; sIdx++) {
+          const slot = TIME_SLOTS[sIdx];
+          const ok = !isSchoolLocked(dIdx, slot) && getAvailableCount(day, sIdx) >= minCount;
+          if (ok && startIdx === null) {
+            startIdx = sIdx;
+          } else if (!ok && startIdx !== null) {
+            ranges.push(`${TIME_SLOTS[startIdx]}~${addThirtyMinutes(TIME_SLOTS[sIdx - 1])}`);
+            startIdx = null;
+          }
+        }
+        if (startIdx !== null) {
+          ranges.push(`${TIME_SLOTS[startIdx]}~${addThirtyMinutes(TIME_SLOTS[TIME_SLOTS.length - 1])}`);
+        }
+
+        lines.push(`${day}요일: ${ranges.length ? ranges.join(", ") : "가능 시간 없음"}`);
+      });
+
+      document.getElementById("matchedOutput").textContent = lines.join("\\n");
+    }
+
+    function applyPreset(type) {
+      const member = appState.members[currentMemberIdx];
+      DAYS.forEach((day, dIdx) => {
+        TIME_SLOTS.forEach((slot, sIdx) => {
+          if (isSchoolLocked(dIdx, slot)) {
+            member.schedule[day][sIdx] = false;
+            return;
+          }
+          if (type === "clear") {
+            member.schedule[day][sIdx] = false;
+          } else if (type === "weekdayEvening") {
+            member.schedule[day][sIdx] = dIdx < 5 && slot >= "17:00";
+          } else if (type === "weekend") {
+            member.schedule[day][sIdx] = dIdx >= 5;
+          }
+        });
+      });
+      renderAll();
+      scheduleAutoSave();
+    }
+
+    function onMinCountChange() {
+      appState.minCount = Number(document.getElementById("minCountSelect").value);
+      renderHeatmapAndSummary();
+      scheduleAutoSave();
+    }
+
+    function copyResultText() {
+      const text = document.getElementById("matchedOutput").textContent;
+      navigator.clipboard?.writeText(text).then(() => {
+        setStatus("결과 복사 완료");
+      }).catch(() => {
+        setStatus("복사 권한 확인 필요");
+      });
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderAll() {
+      renderMemberTabs();
+      renderPersonalGrid();
+      renderHeatmapAndSummary();
+    }
+
+    window.addEventListener("mouseup", () => {
+      isDragging = false;
+    });
+
+    fetchInitialState();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+
+@app.route("/api/state", methods=["GET"])
+def api_get_state():
+    return jsonify(load_state())
+
+
+@app.route("/api/save", methods=["POST"])
+def api_save_state():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("members"), list):
+        return jsonify({"ok": False, "error": "Invalid payload"}), 400
+
+    base = create_default_state()
+    base["minCount"] = int(payload.get("minCount", 9))
+
+    for i in range(9):
+        incoming = payload["members"][i] if i < len(payload["members"]) else {}
+        name = str(incoming.get("name") or f"멤버 {i + 1}").strip()[:20] or f"멤버 {i + 1}"
+        base["members"][i]["name"] = name
+
+        inc_sched = incoming.get("schedule") if isinstance(incoming.get("schedule"), dict) else {}
+        for d_idx, day in enumerate(DAYS):
+            inc_day = inc_sched.get(day) if isinstance(inc_sched.get(day), list) else []
+            for s_idx, slot in enumerate(TIME_SLOTS):
+                if is_school_locked(d_idx, slot):
+                    base["members"][i]["schedule"][day][s_idx] = False
+                else:
+                    val = inc_day[s_idx] if s_idx < len(inc_day) else False
+                    base["members"][i]["schedule"][day][s_idx] = bool(val)
+
+    save_state(base)
+    return jsonify({"ok": True})
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
